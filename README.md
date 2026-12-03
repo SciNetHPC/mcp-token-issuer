@@ -78,7 +78,7 @@ npm start
 4. Issued tokens and revocations are persisted in `TOKEN_STORE_PATH`. MCP
    servers mount that file read-only and reload it on a short poll.
 5. A background sweep rechecks users who hold live tokens against the
-   directory, so an explicitly disabled account loses its tokens without an
+   directory, so a disabled or expired account loses its tokens without an
    administrator acting.
 
 The HTTP surface is small: static pages, `/login`, `/auth/callback`,
@@ -241,12 +241,14 @@ the service rather than failing the whole page.
 
 ## Account disable and revocation
 
-An explicit `x-scinet-account-enabled=FALSE` in the directory applies an
-automatic block: every currently-issued token is revoked and new issuance is
-refused, including for non-cluster services. The block is stored separately
-from the manual/admin blacklist. When the directory stops reporting the
-account as disabled, the automatic block is removed; a manual blacklist is
-never cleared by that restore.
+An explicit `x-scinet-account-enabled=FALSE` or an expired `shadowExpire`
+in the directory applies an automatic block: every currently-issued token is
+revoked and new issuance is refused, including for non-cluster services.
+`shadowExpire` is the account-expiry date in days since the Unix epoch; `-1`
+means no expiry, and the directory uses `1` for a deactivated account. The
+block is stored separately from the manual/admin blacklist. When the directory
+stops reporting the account as disabled, the automatic block is removed; a
+manual blacklist is never cleared by that restore.
 
 Because the directory has no webhook, the issuer checks it:
 

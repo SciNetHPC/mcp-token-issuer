@@ -47,8 +47,9 @@ type Store = {
     // Ops/abuse blacklist, changed only through the admin API.  Restoring an
     // account never removes this.
     manualBlacklisted: string[];
-    // Automatic block driven by `x-scinet-account-enabled=FALSE`.  Removed
-    // when the directory says the account is active again.
+    // Automatic block driven by `x-scinet-account-enabled=FALSE` or an
+    // expired `shadowExpire`.  Removed when the directory says the account is
+    // active again.
     autoBlacklisted: string[];
 };
 

@@ -36,6 +36,15 @@ test("an explicitly disabled account loses all access", () => {
     assert.deepEqual(evaluateClusterAccess({ ...ALLIANCE_TRILLIUM, enabled: false }), NO_CLUSTER_ACCESS);
 });
 
+test("an expired shadowExpire loses all access", () => {
+    assert.deepEqual(evaluateClusterAccess({ ...ALLIANCE_TRILLIUM, expired: true }), NO_CLUSTER_ACCESS);
+    assert.deepEqual(evaluateClusterAccess({ ...ALLIANCE_TRILLIUM, expired: false }), {
+        trillium: true,
+        "trillium-gpu": true,
+        balam: false,
+    });
+});
+
 test("legacy x-access=trillium requires an enabled account", () => {
     assert.deepEqual(
         evaluateClusterAccess({ ccServiceAccess: [], xAccess: ["trillium"], enabled: true }),
@@ -105,6 +114,16 @@ test("a disabled Alliance entry also vetoes Balam membership", () => {
         evaluateClusterAccesses([
             { ...ALLIANCE_TRILLIUM, enabled: false },
             { ccServiceAccess: [], xAccess: [] },
+        ], true),
+        NO_CLUSTER_ACCESS,
+    );
+});
+
+test("an expired entry vetoes every other entitlement and Balam", () => {
+    assert.deepEqual(
+        evaluateClusterAccesses([
+            ALLIANCE_TRILLIUM,
+            { ccServiceAccess: [], xAccess: [], expired: true },
         ], true),
         NO_CLUSTER_ACCESS,
     );

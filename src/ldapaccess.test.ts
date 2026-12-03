@@ -13,6 +13,7 @@ const {
     clusterAccessFor,
     escapeFilterValue,
     lookupDirectoryAccesses,
+    shadowExpireExpired,
 } = await import("./ldapaccess");
 const { NO_CLUSTER_ACCESS } = await import("./accessrules");
 
@@ -40,4 +41,34 @@ test("account state treats any explicit FALSE as disabled", () => {
         ]),
         "disabled",
     );
+});
+
+test("account state treats an expired shadowExpire as disabled", () => {
+    const base = { ccServiceAccess: [], xAccess: [] };
+    assert.equal(accountStateFromEntries([{ ...base, expired: true }]), "disabled");
+    assert.equal(accountStateFromEntries([{ ...base, expired: false }]), "active");
+    assert.equal(
+        accountStateFromEntries([
+            { ...base, expired: false },
+            { ...base, expired: true },
+        ]),
+        "disabled",
+    );
+});
+
+test("shadowExpire is days since the epoch; -1 means no expiry", () => {
+    const today = 2_000; // arbitrary whole day
+    const nowSeconds = today * 86_400 + 12 * 3_600;
+    assert.equal(shadowExpireExpired("-1", nowSeconds), false);
+    assert.equal(shadowExpireExpired("-2", nowSeconds), true);
+    assert.equal(shadowExpireExpired(undefined, nowSeconds), undefined);
+    assert.equal(shadowExpireExpired(null, nowSeconds), undefined);
+    assert.equal(shadowExpireExpired("", nowSeconds), undefined);
+    assert.equal(shadowExpireExpired("1", nowSeconds), true);
+    assert.equal(shadowExpireExpired("0", nowSeconds), true);
+    assert.equal(shadowExpireExpired(String(today - 1), nowSeconds), true);
+    assert.equal(shadowExpireExpired(String(today), nowSeconds), true);
+    assert.equal(shadowExpireExpired(String(today + 1), nowSeconds), false);
+    assert.equal(shadowExpireExpired(["1", "-1"], nowSeconds), true);
+    assert.equal(shadowExpireExpired("not-a-number", nowSeconds), true);
 });

@@ -53,11 +53,35 @@ function parseBoolean(value: unknown): boolean | undefined {
     return undefined;
 }
 
+const SECONDS_PER_DAY = 86_400;
+
+// shadowExpire is the account-expiry date in whole days since the Unix epoch;
+// -1 means "no expiry".  The directory uses 1 as its deactivated sentinel,
+// which is already in the past.  A value at or before today is expired.  A
+// present but unparseable value fails closed so an unexpected representation
+// does not silently keep a deactivated account alive.
+export function shadowExpireExpired(
+    value: unknown,
+    nowSeconds: number = Date.now() / 1000,
+): boolean | undefined {
+    const raw = Array.isArray(value) ? value[0] : value;
+    if (raw === undefined || raw === null) return undefined;
+    const text = typeof raw === "string" ? raw.trim() : String(raw);
+    if (!text) return undefined;
+    if (!/^-?\d+$/.test(text)) return true;
+    const days = Number(text);
+    if (!Number.isSafeInteger(days)) return true;
+    if (days === -1) return false;
+    if (days < 0) return true;
+    return days <= Math.floor(nowSeconds / SECONDS_PER_DAY);
+}
+
 function toDirectoryAccess(entry: Record<string, unknown>): DirectoryAccess {
     return {
         ccServiceAccess: attributeStrings(entry, "ccServiceAccess"),
         xAccess: attributeStrings(entry, "x-access"),
         enabled: parseBoolean(attribute(entry, "x-scinet-account-enabled")),
+        expired: shadowExpireExpired(attribute(entry, "shadowExpire")),
     };
 }
 
@@ -93,7 +117,7 @@ async function searchEntries(client: Client, filter: string): Promise<Record<str
     const result = await client.search(config.ldap.baseDn, {
         scope: "sub",
         filter,
-        attributes: ["ccServiceAccess", "x-access", "x-scinet-account-enabled"],
+        attributes: ["ccServiceAccess", "x-access", "x-scinet-account-enabled", "shadowExpire"],
         sizeLimit: 2,
         timeLimit: Math.max(1, Math.ceil(config.ldap.timeoutMs / 1000)),
     });
@@ -196,19 +220,23 @@ export async function lookupDirectoryAccesses(username: string): Promise<Directo
 export type AccountState = "disabled" | "active" | "unknown";
 
 /**
- * Pure interpretation of the entries: an explicit FALSE on any entry is a
- * person-level disable.  No entries or an ambiguous result is unknown, not
- * "active", so callers never clear a block based on a failed lookup.
+ * Pure interpretation of the entries: an explicit FALSE or an expired
+ * `shadowExpire` on any entry is a person-level disable.  No entries or an
+ * ambiguous result is unknown, not "active", so callers never clear a block
+ * based on a failed lookup.
  */
 export function accountStateFromEntries(entries: DirectoryAccess[]): AccountState {
     if (entries.length === 0) return "unknown";
-    return entries.some((entry) => entry.enabled === false) ? "disabled" : "active";
+    return entries.some((entry) => entry.enabled === false || entry.expired === true)
+        ? "disabled"
+        : "active";
 }
 
 /**
  * Explicit account-disable state, without the access cache.  This deliberately
  * does not treat loss of Trillium as disabled: non-cluster services are still
- * allowed for an expired/non-Trillium account.
+ * allowed for a user without a current Trillium entitlement.  Account expiry
+ * or deactivation (`shadowExpire`) is different: it disables every service.
  */
 export async function accountStateFor(username: string): Promise<AccountState> {
     const trimmed = username.trim();

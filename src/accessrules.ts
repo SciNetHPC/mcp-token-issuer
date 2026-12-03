@@ -12,11 +12,14 @@
 // asks for removal.  Balam access is therefore the intersection:
 // `lcl_balam` membership AND Trillium access.
 //
-// An explicit `x-scinet-account-enabled=FALSE` is a person-level disable: it
-// denies all cluster access, including an entitlement on another directory
-// entry.  Alliance entries do not normally carry the local-account flag, so
-// an absent flag does not block the Alliance path; it does block the local
-// `x-access` paths, which require a positive TRUE.
+// An explicit `x-scinet-account-enabled=FALSE` or an expired `shadowExpire`
+// is a person-level disable: it denies all cluster access, including an
+// entitlement on another directory entry.  Alliance entries do not normally
+// carry the local-account flag, so an absent flag does not block the Alliance
+// path; it does block the local `x-access` paths, which require a positive
+// TRUE.  `shadowExpire` is the account-expiry date in days since the Unix
+// epoch (`-1` means no expiry); the directory uses `1` as its deactivated
+// sentinel.
 
 export type SlurmCluster = "trillium" | "trillium-gpu" | "balam";
 
@@ -33,6 +36,7 @@ export type DirectoryAccess = {
     ccServiceAccess: string[];
     xAccess: string[];
     enabled?: boolean;
+    expired?: boolean;
 };
 
 function normalise(value: string): string {
@@ -40,7 +44,7 @@ function normalise(value: string): string {
 }
 
 export function evaluateClusterAccess(entry: DirectoryAccess | undefined): ClusterAccess {
-    if (!entry || entry.enabled === false) {
+    if (!entry || entry.enabled === false || entry.expired === true) {
         return NO_CLUSTER_ACCESS;
     }
 
@@ -67,9 +71,10 @@ export function evaluateClusterAccess(entry: DirectoryAccess | undefined): Clust
 
 // A person can have two directory entries: an Alliance `uid` entry and a
 // separate SciNet-local `cn` entry.  A person-level disable is authoritative:
-// an explicit `x-scinet-account-enabled=FALSE` on any entry vetoes all cluster
-// access, including an Alliance `ccServiceAccess` entitlement.  Otherwise,
-// evaluate each entry independently and union the results.
+// an explicit `x-scinet-account-enabled=FALSE` or an expired `shadowExpire`
+// on any entry vetoes all cluster access, including an Alliance
+// `ccServiceAccess` entitlement.  Otherwise, evaluate each entry
+// independently and union the results.
 //
 // `balamMember` comes from a separate `lcl_balam` group lookup.  Balam also
 // requires Trillium access, so a group member who has lost Trillium access
@@ -78,7 +83,7 @@ export function evaluateClusterAccesses(
     entries: DirectoryAccess[],
     balamMember = false,
 ): ClusterAccess {
-    if (entries.some((entry) => entry.enabled === false)) {
+    if (entries.some((entry) => entry.enabled === false || entry.expired === true)) {
         return NO_CLUSTER_ACCESS;
     }
 
