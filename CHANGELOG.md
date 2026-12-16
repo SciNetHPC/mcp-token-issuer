@@ -4,6 +4,16 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for the release tag.
 
+## [Unreleased]
+
+### Fixed
+
+- Token-store load failures now fail startup closed instead of replacing the
+  in-memory state with an empty issued/revocation/blacklist store that the next
+  write could persist over the real file. Missing stores require explicit
+  first-run opt-in (`TOKEN_STORE_ALLOW_INIT=1`); unreadable files, malformed
+  JSON, and invalid schemas always abort startup without modifying the file.
+
 ## [0.1.15] - 2026-11-13
 
 ### Fixed

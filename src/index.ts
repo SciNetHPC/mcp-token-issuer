@@ -22,7 +22,15 @@ if (gatedServices.length > 0 && !config.ldap.enabled) {
     process.exit(1);
 }
 
-await initStore();
+try {
+    await initStore();
+} catch (e) {
+    log.error(
+        "token store failed to load; refusing to start:",
+        e instanceof Error ? e.message : String(e),
+    );
+    process.exit(1);
+}
 
 const app = express();
 app.set("trust proxy", 1);

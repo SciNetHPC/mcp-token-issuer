@@ -6,6 +6,8 @@ import path from "node:path";
 
 process.env.TOKEN_HMAC_SECRET = "test-hmac-secret";
 process.env.SESSION_SECRET = "test-session-secret";
+// Each test starts from a fresh empty temp store.
+process.env.TOKEN_STORE_ALLOW_INIT = "1";
 
 const {
     initStore,

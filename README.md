@@ -76,7 +76,11 @@ npm start
 3. `POST /api/tokens` re-checks the same rules before minting, so a crafted
    request cannot obtain a service the UI would have hidden.
 4. Issued tokens and revocations are persisted in `TOKEN_STORE_PATH`. MCP
-   servers mount that file read-only and reload it on a short poll.
+   servers mount that file read-only and reload it on a short poll. The issuer
+   validates the store at startup and fails closed: a missing file requires
+   `TOKEN_STORE_ALLOW_INIT=1` (intentionally provisioned first run only), and
+   unreadable, malformed, or invalid-schema stores always fail startup without
+   falling back to an empty revocation/blacklist state or overwriting the file.
 5. A background sweep rechecks users who hold live tokens against the
    directory, so a disabled or expired account loses its tokens without an
    administrator acting.
@@ -141,6 +145,7 @@ from your secret manager or orchestration layer.
 | `OIDC_REDIRECT_URI` | callback URL registered at the IdP (required) |
 | `TOKEN_HMAC_SECRET` | HMAC key shared with the MCP servers (required) |
 | `TOKEN_STORE_PATH` | JSON file holding issued tokens and revocations (default `./token-store.json`) |
+| `TOKEN_STORE_ALLOW_INIT` | allow startup with a missing store only for an intentionally provisioned first run (default off; read/parse/schema errors always fail closed) |
 | `TOKEN_TTL_DAYS` | default token lifetime in days (default `30`) |
 | `TOKEN_MAX_TTL_DAYS` | maximum lifetime a user may request (default `365`) |
 | `SERVICES` | JSON array describing the token dropdown; see [Services](#services) |

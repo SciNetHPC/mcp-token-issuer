@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -8,6 +8,8 @@ import path from "node:path";
 // reads these at import time.
 process.env.TOKEN_HMAC_SECRET = "test-hmac-secret";
 process.env.SESSION_SECRET = "test-session-secret";
+// Most tests below intentionally start from a fresh empty temp store.
+process.env.TOKEN_STORE_ALLOW_INIT = "1";
 
 const {
     signToken,
@@ -247,4 +249,129 @@ test("an old ordinary blacklist is migrated as manual", async (t) => {
     assert.ok(isBlacklisted("legacy"));
     assert.equal(unblacklistUser("legacy"), true);
     assert.ok(!isBlacklisted("legacy"));
+});
+
+test("a store written by the issuer reloads with issued, revocation and block state", async (t) => {
+    await flushStore();
+    const dir = await mkdtemp(path.join(tmpdir(), "token-issuer-reload-"));
+    t.after(async () => {
+        await flushStore();
+        await rm(dir, { recursive: true, force: true });
+    });
+    process.env.TOKEN_STORE_PATH = path.join(dir, "store.json");
+    await initStore();
+
+    const bob = issueToken("bob", "filemcp", 30, { name: "laptop", groups: ["cc-staff"] });
+    const gone = issueToken("alice", "docs", 30);
+    assert.equal(revoke(gone.jti, "alice"), true);
+    blacklistUser("mallory");
+    await flushStore();
+
+    await initStore();
+    const reloaded = listIssued("bob");
+    assert.deepEqual(reloaded.map((c) => c.jti), [bob.jti]);
+    assert.equal(reloaded[0].name, "laptop");
+    assert.deepEqual(reloaded[0].groups, ["cc-staff"]);
+    assert.ok(isRevoked(gone.jti));
+    assert.ok(isBlacklisted("mallory"));
+});
+
+test("a missing store fails closed unless first-run initialization is allowed", async (t) => {
+    await flushStore();
+    const dir = await mkdtemp(path.join(tmpdir(), "token-issuer-missing-"));
+    t.after(async () => {
+        await flushStore();
+        await rm(dir, { recursive: true, force: true });
+    });
+    const storePath = path.join(dir, "store.json");
+    process.env.TOKEN_STORE_PATH = storePath;
+    const previousFlag = process.env.TOKEN_STORE_ALLOW_INIT;
+    t.after(() => {
+        if (previousFlag === undefined) delete process.env.TOKEN_STORE_ALLOW_INIT;
+        else process.env.TOKEN_STORE_ALLOW_INIT = previousFlag;
+    });
+
+    delete process.env.TOKEN_STORE_ALLOW_INIT;
+    await assert.rejects(
+        initStore(),
+        /missing \(ENOENT\).*TOKEN_STORE_ALLOW_INIT=1/,
+    );
+    await assert.rejects(readFile(storePath, "utf8"), /ENOENT/);
+
+    process.env.TOKEN_STORE_ALLOW_INIT = "1";
+    await initStore();
+    const { jti } = issueToken("bob", "filemcp", 30);
+    await flushStore();
+    const saved = JSON.parse(await readFile(storePath, "utf8"));
+    assert.ok(saved.issued[jti]);
+});
+
+test("a malformed store fails closed without leaking or overwriting it", async (t) => {
+    await flushStore();
+    const dir = await mkdtemp(path.join(tmpdir(), "token-issuer-malformed-"));
+    t.after(async () => {
+        await flushStore();
+        await rm(dir, { recursive: true, force: true });
+    });
+    const storePath = path.join(dir, "store.json");
+    process.env.TOKEN_STORE_PATH = storePath;
+    process.env.TOKEN_STORE_ALLOW_INIT = "1";
+    const raw = '{"issued":{"sensitive-token-value":"x"},"revokedJtis":[';
+    await writeFile(storePath, raw);
+
+    await assert.rejects(initStore(), (err: Error) => {
+        assert.match(err.message, /invalid token store: not valid JSON/);
+        assert.ok(!err.message.includes("sensitive-token-value"));
+        return true;
+    });
+    assert.equal(await readFile(storePath, "utf8"), raw);
+
+    // A caller that ignored the failed load cannot mutate or overwrite it.
+    assert.throws(() => issueToken("bob", "filemcp", 30), /token store is not loaded/);
+    await flushStore();
+    assert.equal(await readFile(storePath, "utf8"), raw);
+});
+
+test("an invalid store schema fails closed", async (t) => {
+    await flushStore();
+    const dir = await mkdtemp(path.join(tmpdir(), "token-issuer-schema-"));
+    t.after(async () => {
+        await flushStore();
+        await rm(dir, { recursive: true, force: true });
+    });
+    const storePath = path.join(dir, "store.json");
+    process.env.TOKEN_STORE_PATH = storePath;
+    process.env.TOKEN_STORE_ALLOW_INIT = "1";
+
+    const cases: Array<[string, RegExp]> = [
+        ["{}", /missing required field issued/],
+        [JSON.stringify({ issued: [], revokedJtis: [] }), /issued must be an object/],
+        [JSON.stringify({ issued: {}, revokedJtis: "x" }), /revokedJtis must be an array/],
+        [JSON.stringify({ issued: {}, revokedJtis: [], blacklisted: "alice" }), /blacklisted must be an array/],
+        [JSON.stringify({ issued: {}, revokedJtis: [], manualBlacklisted: {} }), /manualBlacklisted must be an array/],
+        [
+            JSON.stringify({ issued: { a: { sub: "alice" } }, revokedJtis: [] }),
+            /issued contains an invalid token record/,
+        ],
+    ];
+    for (const [raw, pattern] of cases) {
+        await writeFile(storePath, raw);
+        await assert.rejects(initStore(), pattern);
+        assert.equal(await readFile(storePath, "utf8"), raw);
+    }
+});
+
+test("a non-ENOENT store read failure fails closed", async (t) => {
+    await flushStore();
+    const dir = await mkdtemp(path.join(tmpdir(), "token-issuer-readerr-"));
+    t.after(async () => {
+        await flushStore();
+        await rm(dir, { recursive: true, force: true });
+    });
+    const notDir = path.join(dir, "not-a-directory");
+    await writeFile(notDir, "x");
+    process.env.TOKEN_STORE_PATH = path.join(notDir, "store.json");
+    process.env.TOKEN_STORE_ALLOW_INIT = "1";
+
+    await assert.rejects(initStore(), /cannot read token store .*ENOTDIR/);
 });

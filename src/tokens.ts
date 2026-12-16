@@ -53,14 +53,6 @@ type Store = {
     autoBlacklisted: string[];
 };
 
-type PersistedStore = {
-    issued?: Record<string, TokenClaims>;
-    revokedJtis?: unknown;
-    blacklisted?: unknown;
-    manualBlacklisted?: unknown;
-    autoBlacklisted?: unknown;
-};
-
 function b64u(input: Buffer | string): string {
     return Buffer.from(input).toString("base64url");
 }
@@ -110,13 +102,18 @@ export function verifyToken(token: string, serviceId: string): TokenClaims | nul
 
 // ---------------------------------------------------------------- store --
 
-let store: Store = {
-    issued: {},
-    revokedJtis: [],
-    blacklisted: [],
-    manualBlacklisted: [],
-    autoBlacklisted: [],
-};
+function emptyStore(): Store {
+    return {
+        issued: {},
+        revokedJtis: [],
+        blacklisted: [],
+        manualBlacklisted: [],
+        autoBlacklisted: [],
+    };
+}
+
+let store: Store = emptyStore();
+let storeLoaded = false;
 let storeDirty = false;
 let persistTimer: NodeJS.Timeout | null = null;
 
@@ -143,39 +140,159 @@ function storePath(): string {
     return process.env.TOKEN_STORE_PATH || config.token.storePath;
 }
 
-async function loadStore(): Promise<void> {
-    try {
-        const raw = await fs.readFile(storePath(), "utf8");
-        const parsed = JSON.parse(raw) as PersistedStore;
-        const effective = normUsers(parsed.blacklisted) ?? [];
-        const storedManual = normUsers(parsed.manualBlacklisted);
-        const auto = normUsers(parsed.autoBlacklisted) ?? [];
-        // Stores written before the split only have `blacklisted`; those
-        // entries were all manual.  A partially migrated store may already
-        // have `autoBlacklisted`; keep anything in the effective list that is
-        // not auto as manual so no existing block is lost.
-        const manual = storedManual ?? effective.filter((sub) => !auto.includes(sub));
-        store = {
-            issued: parsed.issued ?? {},
-            revokedJtis: normUsers(parsed.revokedJtis) ?? [],
-            manualBlacklisted: manual,
-            autoBlacklisted: auto,
-            blacklisted: [],
-        };
-        recomputeBlacklisted();
-    } catch {
-        store = {
-            issued: {},
-            revokedJtis: [],
-            blacklisted: [],
-            manualBlacklisted: [],
-            autoBlacklisted: [],
-        };
+// Allow an empty store ONLY for an intentionally provisioned first run.  A
+// missing production store usually means a broken mount or wrong path, so by
+// default ENOENT fails startup closed instead of silently starting with no
+// revocations or blacklist.
+function allowStoreInit(): boolean {
+    const raw = (process.env.TOKEN_STORE_ALLOW_INIT || "").trim().toLowerCase();
+    return raw === "1" || raw === "true";
+}
+
+const RESERVED_STORE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function invalidStore(reason: string): Error {
+    return new Error(`invalid token store: ${reason}`);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function validateStringArray(value: unknown, field: string): string[] {
+    if (!Array.isArray(value)) {
+        throw invalidStore(`${field} must be an array of strings`);
     }
+    for (const item of value) {
+        if (typeof item !== "string") {
+            throw invalidStore(`${field} must contain only strings`);
+        }
+    }
+    return value as string[];
+}
+
+function parseIssued(value: unknown): Record<string, TokenClaims> {
+    if (!isPlainObject(value)) {
+        throw invalidStore("issued must be an object");
+    }
+    const out: Record<string, TokenClaims> = {};
+    for (const [jti, raw] of Object.entries(value)) {
+        if (RESERVED_STORE_KEYS.has(jti)) {
+            throw invalidStore("issued contains a reserved key");
+        }
+        if (!isPlainObject(raw)
+            || typeof raw.sub !== "string"
+            || typeof raw.svc !== "string"
+            || typeof raw.iat !== "number" || !Number.isFinite(raw.iat)
+            || typeof raw.exp !== "number" || !Number.isFinite(raw.exp)
+            || typeof raw.jti !== "string") {
+            throw invalidStore("issued contains an invalid token record");
+        }
+        if (raw.groups !== undefined && (!Array.isArray(raw.groups)
+            || raw.groups.some((group) => typeof group !== "string"))) {
+            throw invalidStore("issued contains an invalid groups claim");
+        }
+        if (raw.name !== undefined && typeof raw.name !== "string") {
+            throw invalidStore("issued contains an invalid name claim");
+        }
+        if (raw.jti !== jti) {
+            throw invalidStore("issued entry key does not match its jti");
+        }
+        const claims: TokenClaims = {
+            sub: raw.sub,
+            svc: raw.svc,
+            iat: raw.iat,
+            exp: raw.exp,
+            jti: raw.jti,
+        };
+        if (raw.groups !== undefined) claims.groups = [...(raw.groups as string[])];
+        if (raw.name !== undefined) claims.name = raw.name;
+        out[jti] = claims;
+    }
+    return out;
+}
+
+function parseStore(raw: string): Store {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        // Do not include the parser message: it can quote store contents.
+        throw invalidStore("not valid JSON");
+    }
+    if (!isPlainObject(parsed)) {
+        throw invalidStore("root must be a JSON object");
+    }
+    if (!hasOwn(parsed, "issued")) {
+        throw invalidStore("missing required field issued");
+    }
+    if (!hasOwn(parsed, "revokedJtis")) {
+        throw invalidStore("missing required field revokedJtis");
+    }
+
+    const issued = parseIssued(parsed.issued);
+    const revokedJtis = normUsers(validateStringArray(parsed.revokedJtis, "revokedJtis")) ?? [];
+
+    const effective = hasOwn(parsed, "blacklisted") && parsed.blacklisted !== undefined
+        ? normUsers(validateStringArray(parsed.blacklisted, "blacklisted")) ?? []
+        : [];
+    const storedManual = hasOwn(parsed, "manualBlacklisted") && parsed.manualBlacklisted !== undefined
+        ? normUsers(validateStringArray(parsed.manualBlacklisted, "manualBlacklisted"))
+        : undefined;
+    const auto = hasOwn(parsed, "autoBlacklisted") && parsed.autoBlacklisted !== undefined
+        ? normUsers(validateStringArray(parsed.autoBlacklisted, "autoBlacklisted")) ?? []
+        : [];
+    // Stores written before the split only have `blacklisted`; those
+    // entries were all manual.  A partially migrated store may already
+    // have `autoBlacklisted`; keep anything in the effective list that is
+    // not auto as manual so no existing block is lost.
+    const manual = storedManual ?? effective.filter((sub) => !auto.includes(sub));
+
+    return {
+        issued,
+        revokedJtis,
+        manualBlacklisted: manual,
+        autoBlacklisted: auto,
+        blacklisted: [...new Set([...manual, ...auto])],
+    };
+}
+
+async function loadStore(): Promise<void> {
+    storeLoaded = false;
+    const path_ = storePath();
+    let raw: string;
+    try {
+        raw = await fs.readFile(path_, "utf8");
+    } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+            if (!allowStoreInit()) {
+                throw new Error(
+                    `token store ${path_} is missing (ENOENT); refusing to start with empty `
+                    + "revocations/blacklist (set TOKEN_STORE_ALLOW_INIT=1 only for a verified first run)",
+                );
+            }
+            store = emptyStore();
+            storeLoaded = true;
+            return;
+        }
+        throw new Error(`cannot read token store ${path_}: ${code ?? "read error"}`);
+    }
+
+    const loaded = parseStore(raw);
+    store = loaded;
+    storeLoaded = true;
 }
 
 async function writeStore(): Promise<void> {
     if (!storeDirty) return;
+    if (!storeLoaded) {
+        throw new Error("refusing to write token store before a successful load");
+    }
     storeDirty = false;
     const path_ = storePath();
     const tmp = `${path_}.tmp`;
@@ -220,6 +337,9 @@ export async function flushStore(): Promise<void> {
 }
 
 function persist(): void {
+    if (!storeLoaded) {
+        throw new Error("token store is not loaded");
+    }
     storeDirty = true;
     scheduleWrite(200);
 }
